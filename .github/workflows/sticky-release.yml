@@ -1,0 +1,173 @@
+# Builds, signs and publishes a Sticky desktop release (Windows, then Mac) to this repository's Releases, where
+# installed copies get their updates and tutormeplease.app/download points.
+#
+# Why here: this repository is public, so GitHub's standard Windows and Mac runners cost nothing. The app's code lives
+# in the private ebothan/Tutorme, which the jobs fetch with the TUTORME_READ_TOKEN secret (read-only).
+#
+# Run it from the Actions tab: Sticky release > Run workflow. Bump "version" in apps/sticky-pc/package.json on the
+# Tutorme branch you build first: installed copies only update to a higher version.
+#
+# Secrets (Settings > Secrets and variables > Actions > New repository secret):
+#   TUTORME_READ_TOKEN     fine-grained token: ebothan/Tutorme only, Contents read-only
+#   MAC_CERT_P12_BASE64    the Developer ID Application certificate (.p12), base64
+#   MAC_CERT_PASSWORD      its password
+#   APPLE_API_KEY_P8       the App Store Connect API key (.p8 file contents), for notarization
+#   APPLE_API_KEY_ID       that key's ID
+#   APPLE_API_ISSUER       its issuer ID
+#   Optional, Windows signing (Azure Trusted Signing, paid; without them the Windows installer is built unsigned):
+#   AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET, STICKY_AZURE_ENDPOINT, STICKY_AZURE_ACCOUNT,
+#   STICKY_AZURE_PROFILE, STICKY_AZURE_PUBLISHER
+# Publishing uses this run's own GitHub token, so no token for this repository is needed.
+#
+# Keeping the private code private in a public log:
+#   - Only someone who can push here can start it (Run workflow); it never runs for pull requests or forks.
+#   - Secrets are passed only to the step that needs them, and GitHub masks them in the log.
+#   - The build's own output goes through .github/scripts/quiet.mjs, which hides every line that could quote source.
+#   - No cache is saved (a public repository's cache can be read by other workflow runs), and nothing is uploaded but
+#     the installers, which are public once published anyway.
+name: Sticky release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Tutorme branch, tag or commit to build
+        type: string
+        default: main
+      platforms:
+        description: Which installers to build
+        type: choice
+        options: [both, windows, mac]
+        default: both
+      dry:
+        description: Build and sign only, do not publish (the installers are attached to the run for 3 days)
+        type: boolean
+        default: false
+      windows_unsigned:
+        description: Windows only - build the installer without signing (Azure signing is not set up). The Mac build is always Developer ID signed and notarized
+        type: boolean
+        default: true
+
+permissions: {}
+
+# One release run at a time: both jobs add files to the same GitHub release, and two creating it at once can leave two.
+concurrency:
+  group: sticky-release
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    if: github.repository == 'ebothan/sticky-releases' && inputs.platforms != 'mac'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: tutorme/apps/sticky-pc
+    steps:
+      - name: Get this repository's build helper
+        uses: actions/checkout@v4
+        with:
+          path: self
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Get the Sticky code from ebothan/Tutorme
+        uses: actions/checkout@v4
+        with:
+          repository: ebothan/Tutorme
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.TUTORME_READ_TOKEN }}
+          path: tutorme
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install (the shared code in packages/ resolves from the repo root)
+        working-directory: tutorme
+        run: npm ci --ignore-scripts --no-audit --no-fund --loglevel=error
+      - name: Install the app
+        run: npm ci --no-audit --no-fund --loglevel=error
+      - name: Build, sign and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          STICKY_AZURE_ENDPOINT: ${{ secrets.STICKY_AZURE_ENDPOINT }}
+          STICKY_AZURE_ACCOUNT: ${{ secrets.STICKY_AZURE_ACCOUNT }}
+          STICKY_AZURE_PROFILE: ${{ secrets.STICKY_AZURE_PROFILE }}
+          STICKY_AZURE_PUBLISHER: ${{ secrets.STICKY_AZURE_PUBLISHER }}
+        run: node "$GITHUB_WORKSPACE/self/.github/scripts/quiet.mjs" scripts/release.mjs --win ${{ inputs.dry && '--dry' || '' }} ${{ inputs.windows_unsigned && '--unsigned' || '' }}
+      - uses: actions/upload-artifact@v4
+        if: inputs.dry
+        with:
+          name: sticky-windows
+          path: tutorme/apps/sticky-pc/release/*.exe
+          retention-days: 3
+
+  mac:
+    # Windows publishes first; the Mac build follows once it has, so Windows copies get a release before Mac testers are
+    # sent a new download. With platforms = mac it runs on its own.
+    needs: windows
+    if: >-
+      always() && github.repository == 'ebothan/sticky-releases' && inputs.platforms != 'windows' &&
+      (needs.windows.result == 'success' || needs.windows.result == 'skipped')
+    runs-on: macos-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: tutorme/apps/sticky-pc
+    steps:
+      - name: Get this repository's build helper
+        uses: actions/checkout@v4
+        with:
+          path: self
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Get the Sticky code from ebothan/Tutorme
+        uses: actions/checkout@v4
+        with:
+          repository: ebothan/Tutorme
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.TUTORME_READ_TOKEN }}
+          path: tutorme
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install (the shared code in packages/ resolves from the repo root)
+        working-directory: tutorme
+        run: npm ci --ignore-scripts --no-audit --no-fund --loglevel=error
+      - name: Install the app
+        run: npm ci --no-audit --no-fund --loglevel=error
+      - name: App Store Connect key for notarization
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/apple"
+          printf '%s' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/apple/AuthKey.p8"
+          echo "APPLE_API_KEY=$RUNNER_TEMP/apple/AuthKey.p8" >> "$GITHUB_ENV"
+      - name: Build, sign, notarize and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CSC_LINK: ${{ secrets.MAC_CERT_P12_BASE64 }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        # Always signed: an ad-hoc Mac copy cannot update itself and loses its permissions on every new build.
+        run: node "$GITHUB_WORKSPACE/self/.github/scripts/quiet.mjs" scripts/release.mjs --mac ${{ inputs.dry && '--dry' || '' }}
+      - name: Remove the notarization key
+        if: always()
+        working-directory: .
+        run: rm -rf "$RUNNER_TEMP/apple"
+      - uses: actions/upload-artifact@v4
+        if: inputs.dry
+        with:
+          name: sticky-mac
+          path: tutorme/apps/sticky-pc/release/*.dmg
+          retention-days: 3
